@@ -30,7 +30,7 @@
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
-#include "images/LoadingIcon.h"
+#include "util/AutoSync.h"
 #include "util/ButtonNavigator.h"
 #include "util/ScreenshotUtil.h"
 
@@ -117,6 +117,9 @@ RTC_NOINIT_ATTR uint32_t silentRebootTarget;
 constexpr uint32_t SILENT_REBOOT_MAGIC = 0xC1EAB007;
 constexpr uint32_t SILENT_REBOOT_TARGET_HOME = 0;
 constexpr uint32_t SILENT_REBOOT_TARGET_READER = 1;
+constexpr uint32_t SILENT_REBOOT_TARGET_HOME_NEWS = 2;
+constexpr uint32_t SILENT_REBOOT_TARGET_HOME_WORDLE = 3;
+constexpr uint32_t SILENT_REBOOT_TARGET_MAX = SILENT_REBOOT_TARGET_HOME_WORDLE;
 
 // How the device is coming back to life, resolved once at boot. Both resume
 // flows suppress the splash and leave the panel holding its pre-boot frame; a
@@ -154,6 +157,26 @@ void silentRestartToReader() {
   silentRebootTarget = SILENT_REBOOT_TARGET_READER;
   silentRebootMagic = SILENT_REBOOT_MAGIC;
   LOG_DBG("MAIN", "Silent restart (target=reader)");
+  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  delay(50);
+  ESP.restart();
+}
+
+void silentRestartToHomeNews() {
+  if (deepSleepInProgress) return;  // sleeping supersedes the heap-defrag reboot
+  silentRebootTarget = SILENT_REBOOT_TARGET_HOME_NEWS;
+  silentRebootMagic = SILENT_REBOOT_MAGIC;
+  LOG_DBG("MAIN", "Silent restart (target=home/news)");
+  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  delay(50);
+  ESP.restart();
+}
+
+void silentRestartToHomeWordle() {
+  if (deepSleepInProgress) return;  // sleeping supersedes the heap-defrag reboot
+  silentRebootTarget = SILENT_REBOOT_TARGET_HOME_WORDLE;
+  silentRebootMagic = SILENT_REBOOT_MAGIC;
+  LOG_DBG("MAIN", "Silent restart (target=home/wordle)");
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   ESP.restart();
@@ -266,6 +289,9 @@ void enterDeepSleep(bool fromTimeout = false) {
   display.deepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
+  // Daily auto-sync: also wake on the RTC timer (ORs with the GPIO wake that
+  // startDeepSleep arms; it never clears other wake sources).
+  AutoSync::armTimerWake();
   powerManager.startDeepSleep(gpio);
 }
 
@@ -322,7 +348,7 @@ void setup() {
   // Bound the target range too — RTC_NOINIT memory is uninitialized on cold boot.
   const bool isSilentReboot = (silentRebootMagic == SILENT_REBOOT_MAGIC);
   const uint32_t snapshotTarget =
-      (isSilentReboot && silentRebootTarget <= SILENT_REBOOT_TARGET_READER) ? silentRebootTarget : 0;
+      (isSilentReboot && silentRebootTarget <= SILENT_REBOOT_TARGET_MAX) ? silentRebootTarget : 0;
   silentRebootMagic = 0;
   silentRebootTarget = 0;
 
@@ -345,6 +371,24 @@ void setup() {
   HalSystem::checkPanic();
 
   SETTINGS.loadFromFile();
+
+  // Timer wake = the daily headless auto-sync. Runs before any display init so
+  // the panel keeps its sleep frame; never returns (ends in deep sleep). The
+  // quick-resume state (showBootScreen, sleep_frame.bin) is deliberately left
+  // untouched so the user's next real wake still resumes normally.
+  if (AutoSync::isTimerWake()) {
+    OPDS_STORE.loadFromFile();
+    AutoSync::runHeadless();
+  }
+
+  // Safety-arm the sync timer for the immediate-resleep paths below (USB-power
+  // wake, aborted power-button press): they call startDeepSleep directly,
+  // bypassing enterDeepSleep's arming. Wake sources persist until sleep starts,
+  // and the timer duration counts from sleep entry — those paths sleep within
+  // milliseconds, so the delta computed here is accurate for them. Normal
+  // sleeps re-arm with a fresh delta in enterDeepSleep (the later call wins).
+  AutoSync::armTimerWake();
+
   APP_STATE.loadFromFile();
   RECENT_BOOKS.loadFromFile();
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
@@ -416,10 +460,12 @@ void setup() {
       APP_STATE.showBootScreen = true;
       APP_STATE.saveToFile();
       if (loadSleepFrameBuffer()) {
-        // Frame restored: swap the sleep moon for the loading icon.
-        const auto pageHeight = renderer.getScreenHeight();
-        renderer.drawImage(LoadingIcon, 0, pageHeight - LOADINGICON_HEIGHT, LOADINGICON_WIDTH, LOADINGICON_HEIGHT);
-        renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+        // Frame restored: no loading-icon swap. The panel keeps the sleep
+        // frame (page + moon) and the activity's first paint — which now
+        // matches the restored content thanks to homeCurrentPage / reader
+        // resume — is the single refresh of the wake. That paint also
+        // re-syncs the panel controller's frame memory lost in deep sleep,
+        // which is why suppressing it entirely caused ghosting before.
       } else {
         activityManager.goToBoot();  // frame file missing, fall back to the splash
       }
@@ -439,6 +485,10 @@ void setup() {
   } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_READER &&
              !APP_STATE.openEpubPath.empty()) {
     activityManager.goToReader(APP_STATE.openEpubPath);
+  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_HOME_NEWS) {
+    activityManager.goHome(HomeMenuItem::NEWS_PAGE);
+  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_HOME_WORDLE) {
+    activityManager.goHome(HomeMenuItem::WORDLE_PAGE);
   } else if (resume == BootResume::Silent) {
     // target == home (or reader with no open book): land on home — don't fall
     // through to the sleep-wake "resume reader" logic, which fires on stale

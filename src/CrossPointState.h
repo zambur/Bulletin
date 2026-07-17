@@ -22,6 +22,10 @@ class CrossPointState {
   uint8_t readerActivityLoadCount = 0;
   bool lastSleepFromReader = false;
   bool showBootScreen = true;
+  // Which home page (0..3) was current when the device slept. Quick-resume
+  // restores that page's pixels; booting Home onto the same page makes the
+  // first paint match the glass instead of snapping back to page 1.
+  uint8_t homeCurrentPage = 0;
 
   // Returns true if idx was shown within the last checkCount picks.
   // Walks backwards from the most recently written slot.

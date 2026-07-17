@@ -117,9 +117,22 @@ class EpubReaderActivity final : public Activity {
   void navigateToHref(const std::string& href, bool savePosition = false);
   void restoreSavedPosition();
 
+  // Push the chapter-selection sub-activity (shared by the reader menu and
+  // the open-with-chapter-list entry used by the home news page).
+  void openChapterSelection();
+  bool openChapterListOnEnter = false;
+  // True when the book lives under /News: Back walks article -> chapter list
+  // -> news page instead of exiting to home. Path-based (not history-based)
+  // so the behavior survives sleep/resume, which reconstructs by path.
+  bool isNewsEpub = false;
+  std::string newsFeedName;  // feed folder name, for preselecting its row on return
+
  public:
-  explicit EpubReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::unique_ptr<Epub> epub)
-      : Activity("EpubReader", renderer, mappedInput), epub(std::move(epub)) {}
+  explicit EpubReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::unique_ptr<Epub> epub,
+                              const bool openChapterList = false)
+      : Activity("EpubReader", renderer, mappedInput), epub(std::move(epub)) {
+    openChapterListOnEnter = openChapterList;
+  }
   void onEnter() override;
   void onExit() override;
   void loop() override;

@@ -35,6 +35,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookmarkUtil.h"
+#include "util/NewsFeedStore.h"
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -159,6 +160,18 @@ void EpubReaderActivity::onEnter() {
   // NOTE: This affects layout math and must be applied before any render calls.
   ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
 
+  {
+    const std::string newsPrefix = std::string(NewsFeedStore::NEWS_DIR) + "/";
+    isNewsEpub = epub->getPath().compare(0, newsPrefix.size(), newsPrefix) == 0;
+    if (isNewsEpub) {
+      // "/News/<feed>/issue.epub" -> "<feed>", used to preselect the feed's
+      // row when Back navigation returns to the home news page.
+      const std::string rest = epub->getPath().substr(newsPrefix.size());
+      const size_t slash = rest.find('/');
+      newsFeedName = (slash != std::string::npos) ? rest.substr(0, slash) : "";
+    }
+  }
+
   epub->setupCacheDir();
 
   HalFile f;
@@ -192,15 +205,54 @@ void EpubReaderActivity::onEnter() {
     }
   }
 
-  // Save current epub as last opened epub and add to recent books
+  // Save current epub as last opened epub and add to recent books. News
+  // digests are excluded from recents: they live on the home news page, and
+  // three daily issues would otherwise evict real books from the capped list.
   APP_STATE.openEpubPath = epub->getPath();
   APP_STATE.saveToFile();
-  RECENT_BOOKS.addBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), epub->getThumbBmpPath());
+  if (!isNewsEpub) {
+    RECENT_BOOKS.addBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), epub->getThumbBmpPath());
+  }
 
   loadCachedBookmarks();
 
+  if (openChapterListOnEnter) {
+    // News-page entry: land on the article (chapter) list instead of the last
+    // reading position. ActivityManager handles the push on its next loop
+    // iteration; cancelling the list falls back to the normal resume position.
+    openChapterListOnEnter = false;
+    openChapterSelection();
+  }
+
   // Trigger first update
   requestUpdate();
+}
+
+void EpubReaderActivity::openChapterSelection() {
+  const int spineIdx = currentSpineIndex;
+  const std::string path = epub->getPath();
+  startActivityForResult(
+      std::make_unique<EpubReaderChapterSelectionActivity>(renderer, mappedInput, epub, path, spineIdx),
+      [this](const ActivityResult& result) {
+        if (!result.isCancelled) {
+          const auto& chapterResult = std::get<ChapterResult>(result.data);
+          RenderLock lock(*this);
+
+          currentSpineIndex = chapterResult.spineIndex;
+
+          // If anchor is not empty, it will be used later to calculate the page number.
+          pendingAnchor = chapterResult.anchor;
+
+          // Otherwise page 0 will be used.
+          nextPageNumber = 0;
+
+          section.reset();
+        } else if (isNewsEpub) {
+          // News digests: backing out of the article list leaves the digest
+          // entirely, landing on the home news page with this feed selected.
+          activityManager.goHome(HomeMenuItem::NEWS_PAGE, newsFeedName);
+        }
+      });
 }
 
 void EpubReaderActivity::onExit() {
@@ -418,17 +470,27 @@ void EpubReaderActivity::loop() {
     }
   }
 
-  // Long press BACK (1s+) goes to file selection
+  // Long press BACK (1s+) goes to file selection; for a news digest it jumps
+  // straight to the home news page so another publication is two presses away.
   if (mappedInput.isPressed(MappedInputManager::Button::Back) && mappedInput.getHeldTime() >= ReaderUtils::GO_HOME_MS) {
-    activityManager.goToFileBrowser(epub ? epub->getPath() : "");
+    if (isNewsEpub) {
+      activityManager.goHome(HomeMenuItem::NEWS_PAGE, newsFeedName);
+    } else {
+      activityManager.goToFileBrowser(epub ? epub->getPath() : "");
+    }
     return;
   }
 
-  // Short press BACK goes directly to home (or restores position if viewing footnote)
+  // Short press BACK goes directly to home (or restores position if viewing footnote).
+  // News digests instead walk back up: article -> chapter/article list -> news page.
   if (mappedInput.wasReleased(MappedInputManager::Button::Back) &&
       mappedInput.getHeldTime() < ReaderUtils::GO_HOME_MS) {
     if (footnoteDepth > 0) {
       restoreSavedPosition();
+      return;
+    }
+    if (isNewsEpub) {
+      openChapterSelection();
       return;
     }
     onGoHome();
@@ -636,26 +698,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
 
   switch (action) {
     case EpubReaderMenuActivity::MenuAction::SELECT_CHAPTER: {
-      const int spineIdx = currentSpineIndex;
-      const std::string path = epub->getPath();
-      startActivityForResult(
-          std::make_unique<EpubReaderChapterSelectionActivity>(renderer, mappedInput, epub, path, spineIdx),
-          [this](const ActivityResult& result) {
-            if (!result.isCancelled) {
-              const auto& chapterResult = std::get<ChapterResult>(result.data);
-              RenderLock lock(*this);
-
-              currentSpineIndex = chapterResult.spineIndex;
-
-              // If anchor is not empty, it will be used later to calculate the page number.
-              pendingAnchor = chapterResult.anchor;
-
-              // Otherwise page 0 will be used.
-              nextPageNumber = 0;
-
-              section.reset();
-            }
-          });
+      openChapterSelection();
       break;
     }
     case EpubReaderMenuActivity::MenuAction::FOOTNOTES: {

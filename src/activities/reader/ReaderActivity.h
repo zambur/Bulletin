@@ -10,7 +10,8 @@ class Txt;
 
 class ReaderActivity final : public Activity {
   std::string initialBookPath;
-  std::string currentBookPath;  // Track current book path for navigation
+  std::string currentBookPath;   // Track current book path for navigation
+  bool openChapterList = false;  // EPUB only: open on the chapter list (news-page entry)
   // Non-static (unlike the other loaders): draws the first-open indexing popup, which needs the renderer.
   std::unique_ptr<Epub> loadEpub(const std::string& path);
   static std::unique_ptr<Xtc> loadXtc(const std::string& path);
@@ -28,8 +29,11 @@ class ReaderActivity final : public Activity {
   void onGoBack();
 
  public:
-  explicit ReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string initialBookPath)
-      : Activity("Reader", renderer, mappedInput), initialBookPath(std::move(initialBookPath)) {}
+  explicit ReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string initialBookPath,
+                          const bool openChapterList = false)
+      : Activity("Reader", renderer, mappedInput), initialBookPath(std::move(initialBookPath)) {
+    this->openChapterList = openChapterList;
+  }
   void onEnter() override;
   bool isReaderActivity() const override { return true; }
 };
